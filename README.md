@@ -10,10 +10,10 @@ Set `VIBE_ACP_PATH` to an absolute path if `vibe-acp` is not on `PATH`. OMP disc
 
 ## Inputs and tools
 
-- Send text and image attachments. Images require a Vibe version that advertises image input over ACP and an active model that can read images.
+- Send text and image attachments. Images require a Vibe version that advertises image input over ACP and an active model that can read images. Vibe 3.2.3 processes text and images separately, so refer to multiple images by attachment order rather than by inline placement.
 - Use OMP tools as usual, including `/vibe` worker tools. OMP advertises enabled tools in the prompt, parses the model's textual tool calls, and applies its own tool and approval rules.
-+- The plugin sets Vibe's tool deny list and turns off its MCP servers, connectors, and subagents in the child process. It requests `ask` mode and rejects all Vibe-native permission requests. This is not a sandbox for `vibe-acp`, and Vibe's enforced admin settings still take precedence.
+- The plugin configures the child process to deny Vibe-native tools and disable its MCP servers, connectors, and subagents. It requests `ask` mode and rejects all Vibe-native permission requests. These settings do not sandbox `vibe-acp`, and Vibe's enforced admin settings still take precedence.
 
-ACP is an agent protocol, not an OpenAI-compatible API. Tool selection depends on the active model following the prompt format. This plugin does not provide native OpenAI function calling or audio input.
+ACP is an agent protocol, not an OpenAI-compatible API. Tool selection depends on the active model following the prompt format. Vibe can report failed native tool attempts even when the plugin has set its deny list. [Vibe supports exposing client tools through MCP](https://github.com/mistralai/mistral-vibe/issues/1771#issuecomment-7558291509), but this plugin keeps MCP tool discovery and execution in OMP. It does not provide native OpenAI function calling or audio input.
 
 Verified with OMP 19.5.1 and Vibe 3.2.3 on Linux.

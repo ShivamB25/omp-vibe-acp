@@ -9,20 +9,22 @@ const provider = "mistral-vibe";
 const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 function promptBlocks(messages: Context["messages"], instructions: string, toolPrompt: string): acp.ContentBlock[] {
-	const text = { type: "text" as const, text: "" };
-	const blocks: acp.ContentBlock[] = [text];
-	const sections = instructions ? [instructions] : [];
+	const blocks: acp.ContentBlock[] = [];
+	let text = instructions;
 	for (const { role, content } of encodeInbandToolHistory(messages, "hermes")) {
-		let line = `${role}: `;
-		if (typeof content === "string") line += content;
+		text += `${text ? "\n\n" : ""}${role}: `;
+		if (typeof content === "string") text += content;
 		else for (const part of content) {
-			if (part.type === "text") line += part.text;
-			else if (part.type === "image") blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+			if (part.type === "text") text += part.text;
+			else if (part.type === "image") {
+				if (text) blocks.push({ type: "text", text });
+				blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+				text = "";
+			}
 		}
-		sections.push(line);
 	}
-	if (toolPrompt) sections.push(toolPrompt);
-	text.text = sections.join("\n\n");
+	if (toolPrompt) text += `${text ? "\n\n" : ""}${toolPrompt}`;
+	if (text) blocks.push({ type: "text", text });
 	return blocks;
 }
 
