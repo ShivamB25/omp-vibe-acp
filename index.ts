@@ -3,16 +3,27 @@ import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
 import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEventStream, type Context, type SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { encodeInbandToolHistory, renderInbandToolPrompt, wrapInbandToolStream } from "@oh-my-pi/pi-ai/dialect";
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 const provider = "mistral-vibe";
 const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
-function transcript(messages: Context["messages"]): string {
-	return encodeInbandToolHistory(messages, "hermes").map(({ role, content }) => {
-		const text = typeof content === "string" ? content : content.map(part => part.type === "text" ? part.text : "").join("");
-		return `${role}: ${text}`;
-	}).join("\n\n");
+function promptBlocks(messages: Context["messages"], instructions: string, toolPrompt: string): acp.ContentBlock[] {
+	const text = { type: "text" as const, text: "" };
+	const blocks: acp.ContentBlock[] = [text];
+	const sections = instructions ? [instructions] : [];
+	for (const { role, content } of encodeInbandToolHistory(messages, "hermes")) {
+		let line = `${role}: `;
+		if (typeof content === "string") line += content;
+		else for (const part of content) {
+			if (part.type === "text") line += part.text;
+			else if (part.type === "image") blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+		}
+		sections.push(line);
+	}
+	if (toolPrompt) sections.push(toolPrompt);
+	text.text = sections.join("\n\n");
+	return blocks;
 }
 
 async function runTurn(
@@ -20,7 +31,6 @@ async function runTurn(
 	message: AssistantMessage,
 	context: Context,
 	options: SimpleStreamOptions,
-	ui: ExtensionContext | undefined,
 ) {
 	const { cwd = process.cwd(), signal, sessionId, providerSessionState: states } = options;
 	const key = `${provider}:${sessionId ?? ""}`;
@@ -28,7 +38,7 @@ async function runTurn(
 	let session: Conversation | undefined;
 	try {
 		signal?.throwIfAborted();
-		if (cached instanceof Conversation && cached.turn) throw new Error("A Vibe turn is already active for this session.");
+		if (cached instanceof Conversation && cached.onUpdate) throw new Error("A Vibe turn is already active for this session.");
 		const previous = cached instanceof Conversation ? context.messages[cached.replyIndex] : undefined;
 		if (cached instanceof Conversation && !cached.closed && cached.cwd === cwd &&
 			previous?.role === "assistant" && previous.timestamp === cached.replyTime) {
@@ -45,8 +55,11 @@ async function runTurn(
 			"OMP tools are not Vibe's native tools. To call an OMP tool, send the following markup as literal reply text, outside any code fence. OMP executes the call after your reply ends. Do not try to invoke these names as native Vibe tools or report a result before OMP supplies it.",
 			renderInbandToolPrompt(tools, "hermes"),
 		].join("\n\n") : "";
-		const input = transcript(session.replyIndex < 0 ? context.messages : context.messages.slice(session.replyIndex + 1));
-		const prompt = [instructions === session.instructions ? "" : instructions, input, toolPrompt].filter(Boolean).join("\n\n");
+		const prompt = promptBlocks(
+			session.replyIndex < 0 ? context.messages : context.messages.slice(session.replyIndex + 1),
+			instructions === session.instructions ? "" : instructions,
+			toolPrompt,
+		);
 		const baseline = session.tokens;
 		let tokens = baseline;
 		const text = { type: "text" as const, text: "" };
@@ -70,10 +83,6 @@ async function runTurn(
 			}
 			text.text += update.content.text;
 			stream.push({ type: "text_delta", contentIndex: 0, delta: update.content.text, partial: message });
-		}, async description => {
-			if (!ui?.hasUI || ui.sessionManager.getSessionId() !== sessionId) return false;
-			const approved = await ui.ui.confirm("Allow this Vibe tool once?", description, { signal });
-			return approved && !signal?.aborted;
 		});
 		signal?.throwIfAborted();
 		if (result.stopReason === "cancelled") throw new DOMException("Vibe cancelled the turn", "AbortError");
@@ -98,15 +107,12 @@ async function runTurn(
 }
 
 export default function register(pi: ExtensionAPI) {
-	let ui: ExtensionContext | undefined;
-	pi.on("session_start", (_event, ctx) => { ui = ctx; });
-	pi.on("session_shutdown", () => { ui = undefined; });
 	pi.registerProvider(provider, {
 		api: "mistral-vibe-acp",
 		baseUrl: "https://vibe-acp.invalid/",
 		apiKey: "local-vibe-acp",
 		models: [{
-			id: "vibe", name: "Mistral Vibe (ACP)", input: ["text"], reasoning: false,
+			id: "vibe", name: "Mistral Vibe (ACP)", input: ["text", "image"], reasoning: false,
 			contextWindow: 128000, maxTokens: 16000, cost,
 		}],
 		streamSimple(model, context, options = {}) {
@@ -116,7 +122,7 @@ export default function register(pi: ExtensionAPI) {
 				role: "assistant", api: model.api, provider: model.provider, model: model.id,
 				content: [], stopReason: "stop", timestamp: Date.now(),
 				usage: { ...cost, totalTokens: 0, cost: { ...cost, total: 0 } },
-			}, context, options, ui);
+			}, context, options);
 			return output;
 		},
 	});
@@ -126,11 +132,9 @@ class Conversation {
 	readonly connection: acp.ClientConnection;
 	readonly child;
 	#closing = false;
+	#supportsImages = false;
 	sessionId?: string;
-	turn?: {
-		update: (update: acp.SessionUpdate) => void;
-		confirm: (description: string) => Promise<boolean>;
-	};
+	onUpdate?: (update: acp.SessionUpdate) => void;
 	replyIndex = -1;
 	replyTime = 0;
 	instructions = "";
@@ -140,17 +144,24 @@ class Conversation {
 		const command = process.env.VIBE_ACP_PATH || "vibe-acp";
 		const executable = Bun.which(command);
 		if (!executable) throw new Error(`Cannot find ${command}. Install Mistral Vibe or set VIBE_ACP_PATH.`);
-		const child = this.child = spawn(executable, [], { cwd, detached: process.platform !== "win32", stdio: ["pipe", "pipe", "ignore"] });
+		const child = this.child = spawn(executable, [], {
+			cwd,
+			detached: process.platform !== "win32",
+			stdio: ["pipe", "pipe", "ignore"],
+			env: {
+				...process.env,
+				VIBE_DISABLED_TOOLS: '["*"]',
+				VIBE_ENABLE_MCP: "false",
+				VIBE_ENABLE_CONNECTORS: "false",
+				VIBE_ENABLE_SUBAGENTS: "false",
+			},
+		});
 		const app = acp.client({ name: "omp-vibe-acp" });
 		app.onNotification("session/update", ({ params }) => {
-			if (params.sessionId === this.sessionId) this.turn?.update(params.update);
+			if (params.sessionId === this.sessionId) this.onUpdate?.(params.update);
 		});
 		app.onRequest("session/request_permission", async ({ params }) => {
-			const { options, toolCall } = params;
-			const allow = options.find(option => option.kind === "allow_once");
-			const action = `${toolCall.title ?? "Vibe tool"}\n${JSON.stringify(toolCall.rawInput ?? toolCall.content ?? "")}`;
-			const approved = allow && params.sessionId === this.sessionId && await this.turn?.confirm(action);
-			const choice = approved ? allow : options.find(option => option.kind === "reject_once");
+			const choice = params.options.find(option => option.kind === "reject_once");
 			return { outcome: choice ? { outcome: "selected", optionId: choice.optionId } : { outcome: "cancelled" } };
 		});
 		const stdout = Readable.toWeb(child.stdout) as unknown as Parameters<typeof acp.ndJsonStream>[1];
@@ -164,22 +175,26 @@ class Conversation {
 		return this.connection.signal.aborted;
 	}
 
-	async prompt(text: string, signal: AbortSignal | undefined, update: (u: acp.SessionUpdate) => void, confirm: (action: string) => Promise<boolean>) {
+	async prompt(prompt: acp.ContentBlock[], signal: AbortSignal | undefined, update: (u: acp.SessionUpdate) => void) {
 		const { agent } = this.connection;
 		const abort = () => {
 			if (this.sessionId) void agent.notify("session/cancel", { sessionId: this.sessionId }).catch(() => {});
 			setTimeout(() => this.close(), 250).unref();
 		};
 		signal?.addEventListener("abort", abort, { once: true });
-		this.turn = { update, confirm };
+		this.onUpdate = update;
 		try {
 			const setup = { cancellationSignal: AbortSignal.timeout(30_000), stopWaitingOnCancel: true };
 			if (!this.sessionId) {
-				await agent.request("initialize", { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} }, setup);
+				const initialized = await agent.request("initialize", { protocolVersion: acp.PROTOCOL_VERSION, clientCapabilities: {} }, setup);
+				this.#supportsImages = initialized.agentCapabilities?.promptCapabilities?.image === true;
 				const session = await agent.request("session/new", { cwd: this.cwd, mcpServers: [] }, setup);
 				this.sessionId = session.sessionId;
 				if (!session.modes?.availableModes.some(mode => mode.id === "ask")) throw new Error("Vibe must offer ask mode.");
 				await agent.request("session/set_mode", { sessionId: this.sessionId, modeId: "ask" }, setup);
+			}
+			if (!this.#supportsImages && prompt.some(block => block.type === "image")) {
+				throw new Error("The Vibe agent does not support image prompts.");
 			}
 			const account = await agent.request<{ budget?: { usagePercentage: number; paygEnabled: boolean } }>(
 				"_account/read", { sessionId: this.sessionId }, setup,
@@ -192,7 +207,7 @@ class Conversation {
 				throw new Error("Disable pay-as-you-go in Mistral before using this provider.");
 			}
 			signal?.throwIfAborted();
-			return await agent.request("session/prompt", { sessionId: this.sessionId, prompt: [{ type: "text", text }] });
+			return await agent.request("session/prompt", { sessionId: this.sessionId, prompt });
 		} catch (error) {
 			if (error instanceof acp.RequestError && error.code === acp.RequestError.authRequired().code) {
 				throw new Error("Sign in with vibe-acp --setup.");
@@ -200,7 +215,7 @@ class Conversation {
 			throw error;
 		} finally {
 			signal?.removeEventListener("abort", abort);
-			this.turn = undefined;
+			this.onUpdate = undefined;
 		}
 	}
 
