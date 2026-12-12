@@ -7,6 +7,7 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 const provider = "mistral-vibe";
 const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+const cancelGraceMs = 2_000;
 
 function promptBlocks(messages: Context["messages"], instructions: string, toolPrompt: string): acp.ContentBlock[] {
 	const blocks: acp.ContentBlock[] = [];
@@ -40,7 +41,7 @@ async function runTurn(
 	let session: Conversation | undefined;
 	try {
 		signal?.throwIfAborted();
-		if (cached instanceof Conversation && cached.onUpdate) throw new Error("A Vibe turn is already active for this session.");
+		if (cached instanceof Conversation && cached.turn) throw new Error("A Vibe turn is already active for this session.");
 		const previous = cached instanceof Conversation ? context.messages[cached.replyIndex] : undefined;
 		if (cached instanceof Conversation && !cached.closed && cached.cwd === cwd &&
 			previous?.role === "assistant" && previous.timestamp === cached.replyTime) {
@@ -86,8 +87,8 @@ async function runTurn(
 			text.text += update.content.text;
 			stream.push({ type: "text_delta", contentIndex: 0, delta: update.content.text, partial: message });
 		});
-		signal?.throwIfAborted();
 		if (result.stopReason === "cancelled") throw new DOMException("Vibe cancelled the turn", "AbortError");
+		signal?.throwIfAborted();
 		if (result.stopReason === "refusal") throw new Error(text.text || "Vibe refused the request");
 		if (message.content.length) stream.push({ type: "text_end", contentIndex: 0, content: text.text, partial: message });
 		session.tokens = tokens;
@@ -136,7 +137,7 @@ class Conversation {
 	#closing = false;
 	#supportsImages = false;
 	sessionId?: string;
-	onUpdate?: (update: acp.SessionUpdate) => void;
+	turn?: { update: (update: acp.SessionUpdate) => void; signal: AbortSignal | undefined };
 	replyIndex = -1;
 	replyTime = 0;
 	instructions = "";
@@ -160,9 +161,12 @@ class Conversation {
 		});
 		const app = acp.client({ name: "omp-vibe-acp" });
 		app.onNotification("session/update", ({ params }) => {
-			if (params.sessionId === this.sessionId) this.onUpdate?.(params.update);
+			if (params.sessionId === this.sessionId) this.turn?.update(params.update);
 		});
 		app.onRequest("session/request_permission", async ({ params }) => {
+			if (!this.turn || this.turn.signal?.aborted || params.sessionId !== this.sessionId) {
+				return { outcome: { outcome: "cancelled" } };
+			}
 			const choice = params.options.find(option => option.kind === "reject_once");
 			return { outcome: choice ? { outcome: "selected", optionId: choice.optionId } : { outcome: "cancelled" } };
 		});
@@ -179,12 +183,18 @@ class Conversation {
 
 	async prompt(prompt: acp.ContentBlock[], signal: AbortSignal | undefined, update: (u: acp.SessionUpdate) => void) {
 		const { agent } = this.connection;
+		let pendingSession: string | undefined;
+		let forceClose: NodeJS.Timeout | undefined;
 		const abort = () => {
-			if (this.sessionId) void agent.notify("session/cancel", { sessionId: this.sessionId }).catch(() => {});
-			setTimeout(() => this.close(), 250).unref();
+			if (!pendingSession) {
+				this.close();
+				return;
+			}
+			forceClose = setTimeout(() => this.close(), cancelGraceMs).unref();
+			void agent.notify("session/cancel", { sessionId: pendingSession }).catch(() => this.close());
 		};
 		signal?.addEventListener("abort", abort, { once: true });
-		this.onUpdate = update;
+		this.turn = { update, signal };
 		try {
 			const setup = { cancellationSignal: AbortSignal.timeout(30_000), stopWaitingOnCancel: true };
 			if (!this.sessionId) {
@@ -209,15 +219,17 @@ class Conversation {
 				throw new Error("Disable pay-as-you-go in Mistral before using this provider.");
 			}
 			signal?.throwIfAborted();
-			return await agent.request("session/prompt", { sessionId: this.sessionId, prompt });
+			pendingSession = this.sessionId;
+			return await agent.request("session/prompt", { sessionId: pendingSession, prompt });
 		} catch (error) {
 			if (error instanceof acp.RequestError && error.code === acp.RequestError.authRequired().code) {
 				throw new Error("Sign in with vibe-acp --setup.");
 			}
 			throw error;
 		} finally {
+			clearTimeout(forceClose);
 			signal?.removeEventListener("abort", abort);
-			this.onUpdate = undefined;
+			this.turn = undefined;
 		}
 	}
 
